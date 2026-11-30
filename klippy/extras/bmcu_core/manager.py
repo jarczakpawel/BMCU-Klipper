@@ -447,6 +447,8 @@ class BMCUManager(object):
                     self.refill.print_backups[source_i] = [
                         dict(item) for item in items if isinstance(item, dict)]
         self._register_commands()
+        self.printer.lookup_object('webhooks').register_endpoint(
+            'bmcu/stop', self._handle_stop_webhook)
         self.printer.register_event_handler('klippy:ready', self._handle_ready)
         self.printer.register_event_handler('klippy:disconnect', self._handle_disconnect)
 
@@ -13782,14 +13784,28 @@ class BMCUManager(object):
                         pass
         gcmd.respond_info('BMCU status refreshed')
 
-    def cmd_STOP(self, gcmd):
+    def _stop_all_devices(self):
         self._u1_stop_generation += 1
         if self._u1_background_jobs:
             self._cancel_u1_background_jobs('BMCU_STOP', wait=False)
+        ready = 0
         for device in self.devices:
             if device.ready:
                 device.stop_all()
                 self._release_u1_foreground_async_slot(device)
+                ready += 1
+        return ready
+
+    def _handle_stop_webhook(self, request):
+        try:
+            ready = self._stop_all_devices()
+        except Exception as exc:
+            request.send({'accepted': False, 'error': str(exc)})
+            return
+        request.send({'accepted': bool(ready), 'devices': ready})
+
+    def cmd_STOP(self, gcmd):
+        self._stop_all_devices()
         gcmd.respond_info('BMCU all motion stopped')
 
     def cmd_CALIBRATE(self, gcmd):

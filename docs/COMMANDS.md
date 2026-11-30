@@ -152,6 +152,7 @@ The printer's normal `RESUME` is additionally used as a fail-closed gate for a p
 | `BMCU_STATUS` | - | Returns BMCU-Klipper state. |
 | `BMCU_REFRESH` | optional `DEVICE` | Forces a device-status refresh. |
 | `BMCU_STOP` | - | Sends stop to all ready BMCU modules. |
+
 | `BMCU_CLEAR_ERROR` | optional `DEVICE`, `HOST_ONLY=1` | With `DEVICE`, clears controller error state, refreshes the snapshot and clears host `last_error`. `HOST_ONLY=1` dismisses only the host error banner. |
 | `BMCU_SAVE_STATE` | - | Forces saving the current persistent state. Normally this is done automatically. |
 | `BMCU_ANALYZE_PRINTER` | - | Analyzes Klipper objects and shows the detected topology/preset. Useful when creating a new integration. |
@@ -163,6 +164,8 @@ BMCU_REFRESH DEVICE=bmcu0
 BMCU_CLEAR_ERROR DEVICE=bmcu0
 BMCU_ANALYZE_PRINTER
 ```
+
+Urgent STOP outside a synchronous G-code operation can be requested directly through the Klipper Unix-socket webhooks RPC `bmcu/stop`, using empty `params`. The response contains `accepted` and `devices`, where `accepted` confirms that the command reached the host and was sent to at least one ready device. It does not independently prove that physical motion has stopped. The normal `BMCU_STOP` G-code command uses the same internal stop procedure, but G-code commands may be serialized behind an ongoing motion operation. The webhook avoids that G-code queue.
 
 ---
 
