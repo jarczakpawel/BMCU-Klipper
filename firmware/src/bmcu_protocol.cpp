@@ -156,7 +156,6 @@ static uint8_t host_online;
 static uint8_t host_session_ready;
 static uint32_t seq_rx_last;
 static uint32_t last_rx_tick;
-static uint32_t last_status_tick;
 static uint8_t last_motion[4];
 static uint8_t last_present[4];
 static uint8_t last_route_snapshot;
@@ -1753,7 +1752,7 @@ static void process_auto_calibration(void)
     g_last_op_state = wire_state;
     g_last_op_reason = reason;
     g_event_counter++;
-    send_status(0u);
+    /* Status is host-polled (GET_STATUS); no unsolicited STATUS on the wire. */
 }
 
 static void process_events(void)
@@ -1775,7 +1774,7 @@ static void process_events(void)
         return;
     }
 
-    bool status_changed = false;
+    /* Bump event_counter on local changes; Host learns via periodic GET_STATUS. */
     for (uint8_t ch = 0; ch < 4; ch++)
     {
         const uint8_t motion = (uint8_t)ams[0].filament[ch].motion;
@@ -1783,14 +1782,12 @@ static void process_events(void)
         {
             last_motion[ch] = motion;
             g_event_counter++;
-            status_changed = true;
         }
         const uint8_t present = Motion_control_filament_present(ch);
         if (present != last_present[ch])
         {
             last_present[ch] = present;
             g_event_counter++;
-            status_changed = true;
         }
     }
 
@@ -1800,19 +1797,6 @@ static void process_events(void)
     {
         last_route_snapshot = route_snapshot;
         g_event_counter++;
-        status_changed = true;
-    }
-    if (status_changed)
-    {
-        last_status_tick = now;
-        send_status(0u);
-    }
-
-    const uint32_t period = any_motion_active() || any_operation_active() ? ticks_ms(500u) : ticks_ms(30000u);
-    if ((uint32_t)(now - last_status_tick) >= period)
-    {
-        last_status_tick = now;
-        send_status(0);
     }
 }
 
@@ -1825,7 +1809,6 @@ void bmcu_protocol_init(void)
     host_session_ready = 0u;
     seq_rx_last = 0u;
     last_rx_tick = now_ticks();
-    last_status_tick = now_ticks();
     last_route_snapshot = (uint8_t)(ams_state_get_loaded_mask() |
                                             (ams_state_get_uncertain_mask() << 4));
     g_event_counter = 1u;

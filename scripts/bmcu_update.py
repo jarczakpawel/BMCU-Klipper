@@ -1420,8 +1420,12 @@ class Updater:
 
             assert_frozen_serial_port(port_identity)
             wait_serial_port_free(port_identity)
+            # TTL/RS485: keep 115200 like WCHISPStudio. USB auto: 1 Mbps.
+            isp_fast_baud = (
+                1_000_000 if str(self.args.mode) == 'usb' else 115200)
             identity = flash_image(
                 self.args.port, full_image, mode=self.args.mode,
+                baud=115200, fast_baud=isp_fast_baud,
                 manual_timeout=self.args.manual_timeout,
                 log_callback=self.reporter.log,
                 progress_callback=self._mapped_isp_progress, before_erase=before_erase,
