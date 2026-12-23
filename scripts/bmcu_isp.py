@@ -141,14 +141,20 @@ class IspIdentity:
         return self.uid8.hex().upper()
 
 class WchIsp:
-    def __init__(self, port, baud=115200, parity='N', trace=False, serial_factory=None):
+    def __init__(self, port, baud=115200, parity='N', trace=False, serial_factory=None,
+                 post_tx_delay_s=0.0, pre_tx_delay_s=0.0):
         self.port = port
         self.baud = int(baud)
         self.parity = parity
         self.trace = bool(trace)
         self.serial_factory = serial_factory
+        # Half-duplex RS485 auto-DE adapters need a quiet gap after the MCU's
+        # reply (RX -> TX turnaround) before the host drives the bus again.
+        self.post_tx_delay_s = max(0.0, float(post_tx_delay_s or 0.0))
+        self.pre_tx_delay_s = max(0.0, float(pre_tx_delay_s or 0.0))
         self.ser = None
         self.rx = bytearray()
+        self.last_rx_at = 0.0
 
     def _write_all(self, packet, timeout=ISP_WRITE_TIMEOUT):
         deadline = time.monotonic() + float(timeout)
@@ -204,7 +210,10 @@ class WchIsp:
         while time.monotonic() < deadline:
             waiting = getattr(self.ser, 'in_waiting', 0)
             if waiting:
-                self.rx.extend(self.ser.read(min(int(waiting), MAX_ISP_RX)))
+                chunk = self.ser.read(min(int(waiting), MAX_ISP_RX))
+                if chunk:
+                    self.last_rx_at = time.monotonic()
+                    self.rx.extend(chunk)
                 if len(self.rx) > MAX_ISP_RX:
 
                     marker = self.rx.rfind(MAGIC_RSP)
@@ -237,12 +246,53 @@ class WchIsp:
             time.sleep(0.002)
         raise TimeoutError('timeout waiting for ISP cmd=0x%02X' % expect_cmd)
 
+    def _wait_bus_idle(self):
+        if self.pre_tx_delay_s <= 0.0:
+            return
+        # Ensure RX->TX turnaround gap and drain any stray RS485 DE-release
+        # glitch bytes before asserting TX.
+        deadline = time.monotonic() + 0.25
+        while True:
+            now = time.monotonic()
+            remaining = (self.last_rx_at + self.pre_tx_delay_s) - now
+            if remaining > 0.0:
+                time.sleep(min(remaining, self.pre_tx_delay_s))
+            waiting = getattr(self.ser, 'in_waiting', 0)
+            if waiting:
+                stray = self.ser.read(min(int(waiting), MAX_ISP_RX))
+                if stray:
+                    self.last_rx_at = time.monotonic()
+                    if time.monotonic() < deadline:
+                        continue
+            break
+        self.rx.clear()
+
     def txrx(self, packet, expect_cmd, timeout):
+        self._wait_bus_idle()
         if self.trace:
             print('TX ' + packet.hex())
         self._write_all(packet)
         self.ser.flush()
+        if self.post_tx_delay_s > 0.0:
+            time.sleep(self.post_tx_delay_s)
         return self.recv(expect_cmd, timeout)
+
+    def txrx_retry(self, packet, expect_cmd, timeout, retries=1,
+                   retry_delay_s=0.05, label='', log_callback=None):
+        attempts = max(1, int(retries))
+        for attempt in range(1, attempts + 1):
+            try:
+                return self.txrx(packet, expect_cmd, timeout)
+            except TimeoutError:
+                if attempt >= attempts:
+                    raise
+                if label:
+                    _log(log_callback, 'INFO',
+                         'ISP %s timeout; retrying (%d/%d)' %
+                         (label, attempt + 1, attempts))
+                time.sleep(retry_delay_s)
+                self.flush()
+                self.last_rx_at = time.monotonic()
 
 def set_lines(isp, boot_is_dtr, boot_value, reset_value):
     if boot_is_dtr:
@@ -330,7 +380,7 @@ def _program_chunks(image):
         chunks.append((address, plain))
     return chunks
 
-def flash_image(port, image, mode='usb', baud=115200, fast_baud=1_000_000,
+def flash_image(port, image, mode='usb', baud=115200, fast_baud=None,
                 manual_timeout=600.0, trace=False, log_callback=None,
                 progress_callback=None, before_erase=None, expected_isp_uid=''):
 
@@ -339,6 +389,10 @@ def flash_image(port, image, mode='usb', baud=115200, fast_baud=1_000_000,
         raise ValueError('firmware image must contain 1..65536 bytes')
     mode = _normalized_mode(mode)
     baud = int(baud)
+    # USB full-duplex can program at 1 Mbps. TTL / USB-485 adapters match
+    # WCHISPStudio by staying at the link baud (default 115200).
+    if fast_baud is None:
+        fast_baud = 1_000_000 if mode == 'usb' else baud
     fast_baud = int(fast_baud)
     manual_timeout = float(manual_timeout)
     if not 9600 <= baud <= 2000000 or not 9600 <= fast_baud <= 2000000:
@@ -346,7 +400,10 @@ def flash_image(port, image, mode='usb', baud=115200, fast_baud=1_000_000,
     if not math.isfinite(manual_timeout) or not 1.0 <= manual_timeout <= 3600.0:
         raise ValueError('manual_timeout must be finite and within 1..3600 seconds')
 
-    isp = WchIsp(port, baud=baud, trace=trace)
+    # Half-duplex RS485 auto-DE needs a quiet RX->TX turnaround gap after each
+    # MCU reply before the host drives the bus for the next ISP command.
+    pre_tx_delay_s = 0.005 if mode == 'ttl' else 0.0
+    isp = WchIsp(port, baud=baud, trace=trace, pre_tx_delay_s=pre_tx_delay_s)
     identify_packet = build_identify()
     autodi = None
     erase_started = False
@@ -494,37 +551,56 @@ def flash_image(port, image, mode='usb', baud=115200, fast_baud=1_000_000,
             if code != 0:
                 raise RuntimeError('erase verification failed at 0x%04X' % address)
 
-        code, _ = isp.txrx(build_set_baud(int(fast_baud)), CMD_SET_BAUD, ISP_COMMAND_TIMEOUT)
-        if code != 0:
-            raise RuntimeError('set_baud failed')
-        time.sleep(0.03)
-        isp.set_baud(int(fast_baud))
-        isp.flush()
+        if int(fast_baud) != int(baud):
+            code, _ = isp.txrx(build_set_baud(int(fast_baud)), CMD_SET_BAUD, ISP_COMMAND_TIMEOUT)
+            if code != 0:
+                raise RuntimeError('set_baud failed')
+            time.sleep(0.03)
+            isp.set_baud(int(fast_baud))
+            isp.flush()
+            _log(log_callback, 'INFO', 'ISP program baud %d' % int(fast_baud))
+        else:
+            _log(log_callback, 'INFO',
+                 'ISP program baud kept at %d (WCHISPStudio-compatible TTL/RS485)' %
+                 int(baud))
 
         chunks = _program_chunks(image)
         total = len(chunks)
+        chunk_timeout = 3.0 if mode == 'ttl' else ISP_PROGRAM_TIMEOUT
+        chunk_retries = 3 if mode == 'ttl' else 1
         _progress(progress_callback, 10, 'program',
-                  'Programming %d-byte firmware image' % len(image))
+                  'Programming %d-byte firmware image at %d baud' %
+                  (len(image), int(fast_baud)))
         for index, (address, plain) in enumerate(chunks, 1):
-            code, _ = isp.txrx(build_program(address, xor_crypt(plain, xor_key)),
-                               CMD_PROGRAM, ISP_PROGRAM_TIMEOUT)
+            code, _ = isp.txrx_retry(
+                build_program(address, xor_crypt(plain, xor_key)),
+                CMD_PROGRAM, chunk_timeout, retries=chunk_retries,
+                label='program 0x%04X' % address, log_callback=log_callback)
             if code != 0:
                 raise RuntimeError('program failed at 0x%04X' % address)
             _progress(progress_callback, 10 + index * 42 // total, 'program',
                       'Programming %d/%d' % (index, total))
         flush_address = chunks[-1][0] + len(chunks[-1][1])
-        code, _ = isp.txrx(build_program(flush_address, b''), CMD_PROGRAM, ISP_PROGRAM_TIMEOUT)
+        code, _ = isp.txrx_retry(
+            build_program(flush_address, b''),
+            CMD_PROGRAM, chunk_timeout, retries=chunk_retries,
+            label='program flush', log_callback=log_callback)
         if code != 0:
             raise RuntimeError('program flush failed')
 
-        code, key_response2 = isp.txrx(build_isp_key(seed), CMD_ISP_KEY, ISP_COMMAND_TIMEOUT)
+        code, key_response2 = isp.txrx_retry(
+            build_isp_key(seed), CMD_ISP_KEY, ISP_COMMAND_TIMEOUT,
+            retries=chunk_retries, label='isp_key before verify',
+            log_callback=log_callback)
         if code != 0 or not key_response2 or key_response2[0] != boot_sum:
             raise RuntimeError('isp_key before verify failed')
 
         _progress(progress_callback, 53, 'verify', 'Verifying programmed firmware')
         for index, (address, plain) in enumerate(chunks, 1):
-            code, _ = isp.txrx(build_verify(address, xor_crypt(plain, xor_key)),
-                               CMD_VERIFY, ISP_COMMAND_TIMEOUT)
+            code, _ = isp.txrx_retry(
+                build_verify(address, xor_crypt(plain, xor_key)),
+                CMD_VERIFY, chunk_timeout, retries=chunk_retries,
+                label='verify 0x%04X' % address, log_callback=log_callback)
             if code != 0:
                 raise RuntimeError('verify failed at 0x%04X' % address)
             _progress(progress_callback, 53 + index * 45 // total, 'verify',

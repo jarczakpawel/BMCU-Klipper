@@ -14,6 +14,10 @@
 #define BMCU_UART_TX_FRAME_MAX 256u
 #define BMCU_UART_TX_CRITICAL_SLOTS 4u
 #define BMCU_UART_TX_NORMAL_SLOTS 2u
+/* Delay TX after last RX byte so cheap auto-DE RS485 adapters can release the bus. */
+#ifndef BMCU_UART_RX_TX_TURNAROUND_US
+#define BMCU_UART_RX_TX_TURNAROUND_US 5000u
+#endif
 
 struct TxSlot
 {
@@ -41,6 +45,8 @@ static uint8_t tx_active_critical = 0u;
 static uint32_t tx_dropped = 0u;
 static uint32_t tx_errors = 0u;
 static uint32_t tx_started_tick = 0u;
+static uint32_t last_rx_tick = 0u;
+static uint8_t last_rx_valid = 0u;
 
 static uint32_t rx_produced(void)
 {
@@ -122,6 +128,15 @@ static void tx_pop_active(void)
 static void tx_start_next(void)
 {
     if (tx_busy || tx_wait_tc) return;
+
+#if BMCU_UART_RX_TX_TURNAROUND_US
+    if (last_rx_valid)
+    {
+        const uint32_t needed = us_to_ticks32(BMCU_UART_RX_TX_TURNAROUND_US);
+        if (needed && (uint32_t)(time_ticks32() - last_rx_tick) < needed)
+            return;
+    }
+#endif
 
     TxSlot *slot = 0;
     if (tx_critical_count)
@@ -229,6 +244,8 @@ void bmcu_uart_init(uint32_t baud)
     tx_busy = tx_wait_tc = 0u;
     tx_started_tick = 0u;
     tx_dropped = tx_errors = 0u;
+    last_rx_tick = 0u;
+    last_rx_valid = 0u;
 }
 
 bool bmcu_uart_read_byte(uint8_t *out)
@@ -245,6 +262,8 @@ bool bmcu_uart_read_byte(uint8_t *out)
     if (rx_consumed == head) return false;
     *out = rx_dma_buf[rx_consumed & BMCU_UART_RX_MASK];
     ++rx_consumed;
+    last_rx_tick = time_ticks32();
+    last_rx_valid = 1u;
     return true;
 }
 
@@ -372,6 +391,15 @@ void bmcu_uart_poll(void)
 bool bmcu_uart_tx_idle(void)
 {
     return !tx_busy && !tx_wait_tc && !tx_critical_count && !tx_normal_count;
+}
+
+bool bmcu_uart_rx_idle_us(uint32_t us)
+{
+    if (!us) return true;
+    if (!last_rx_valid) return true;
+    const uint32_t needed = us_to_ticks32(us);
+    if (!needed) return true;
+    return (uint32_t)(time_ticks32() - last_rx_tick) >= needed;
 }
 
 uint8_t bmcu_uart_critical_free(void)
